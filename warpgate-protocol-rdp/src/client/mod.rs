@@ -11,21 +11,20 @@ mod logon;
 mod microphone;
 mod tls;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_cliprdr::backend::ClipboardMessage;
 use ironrdp_connector::connection_activation::{
-    ConnectionActivationFactory, ConnectionActivationSequence, ConnectionActivationState,
+    ConnectionActivationFactory, ConnectionActivationState,
 };
 use ironrdp_connector::credssp::KerberosConfig;
-use ironrdp_connector::{
-    self as connector, ConnectionResult, ConnectorResult, Credentials, MonotonicInstant, Sequence,
-    State, Written,
-};
-use ironrdp_core::WriteBuf;
+use ironrdp_connector::{self as connector, ConnectionResult, Credentials, Sequence};
+use ironrdp_core::{MonotonicInstant, WriteBuf};
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_displaycontrol::pdu::MonitorLayoutEntry;
 use ironrdp_dvc::DrdynvcClient;
@@ -33,7 +32,7 @@ use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
 use ironrdp_egfx::pdu::{Codec1Type, GfxPdu};
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_graphics::pointer::DecodedPointer;
-use ironrdp_pdu::PduHint;
+use ironrdp_pdu::Action;
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::capability_sets::{
@@ -66,8 +65,9 @@ pub use self::audio::pcm_format;
 use self::audio::{AudioForwarder, dynamic_audio};
 use self::drives::DriveLink;
 pub(crate) use self::drives::DriveSetup;
-pub(crate) use self::logon::LogonWatcher;
+pub use self::logon::LogonWatcher;
 use self::microphone::{MicrophoneInput, MicrophoneRelay};
+use crate::client::input::InputHold;
 use crate::clipboard::{Clipboard, ClipboardSink, TextClipboard};
 use crate::desktop_size::bound_desktop_size;
 use crate::drive::DriveUpdate;
@@ -76,6 +76,9 @@ type Framed = TokioFramed<tls::TargetTlsStream>;
 
 /// Signals that the session was aborted from the Warpgate side.
 struct Aborted;
+
+/// How long input is held for a target that does not acknowledge a clipboard offer.
+const CLIPBOARD_ACK_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// cliprdr passes this to active_loop which owns transport and events
 #[derive(Debug)]
@@ -179,7 +182,7 @@ pub async fn run(
 
     let (connection_result, framed) = within_deadline(
         DESKTOP_HANDSHAKE_TIMEOUT,
-        connect(
+        Box::pin(connect(
             config,
             options.host.clone(),
             options.port,
@@ -192,7 +195,7 @@ pub async fn run(
                 microphone: microphone_channel,
                 drives: drive_channels,
             },
-        ),
+        )),
     )
     .await?;
 
@@ -277,6 +280,8 @@ async fn active_loop(
     // for it again is dropped: the target would still answer with a reactivation or a
     // graphics reset, and the viewer re-sends its size right after connecting.
     let mut requested_size = (u32::from(image.width()), u32::from(image.height()));
+    let mut input_hold = InputHold::new(clipboard.acks(), CLIPBOARD_ACK_TIMEOUT);
+    let mut deferred = DeferredFrames::new();
     let mut reported_size = None;
     let mut clipboard_timeouts = tokio::time::interval(CLIPBOARD_TIMEOUT_TICK);
     clipboard_timeouts.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -309,6 +314,12 @@ async fn active_loop(
         let outputs = tokio::select! {
             biased;
             _ = abort_rx.recv() => return Ok(()),
+            ops = input_hold.released() => {
+                let events = input_db.apply(ops);
+                active_stage
+                    .process_fastpath_input(image, &events)
+                    .context("processing input")?
+            }
             input = input_rx.recv() => {
                 let Some(first) = input else {
                     return Ok(());
@@ -348,13 +359,12 @@ async fn active_loop(
                                 }),
                             }
                         }
-                        other => input::translate(other, &mut ops),
+                        other => input::translate(&other, &mut ops),
                     }
                 }
 
-                // flush cliprdr offers enqueued in the loop above
-                // flushed before the the fastpath messages below
-                // so that clipboard is written before ctrl-v arrives
+                // Flush cliprdr offers enqueued in the loop above ahead of the input that
+                // followed them.
                 while let Ok(out) = clipboard_rx.try_recv() {
                     if !handle_clipboard_out(out, &mut framed, &mut active_stage, event_tx, abort_rx)
                         .await?
@@ -383,6 +393,9 @@ async fn active_loop(
                 if ops.is_empty() {
                     continue;
                 }
+                let Some(ops) = input_hold.admit(ops) else {
+                    continue;
+                };
                 let events = input_db.apply(ops);
                 active_stage
                     .process_fastpath_input(image, &events)
@@ -433,6 +446,12 @@ async fn active_loop(
                 drive_clipboard_timeouts(&mut framed, &mut active_stage).await?;
                 continue;
             }
+            // This arm precedes `read_pdu` to keep the target's frames in arrival order
+            Some((frame, received_at)) = async { deferred.pop_front() } => {
+                active_stage
+                    .process(image, Action::X224, &frame, received_at)
+                    .context("processing PDU")?
+            }
             pdu = framed.read_pdu() => {
                 let (action, payload) = pdu.context("reading PDU")?;
                 let received_at = framed.last_read_at();
@@ -471,20 +490,19 @@ async fn active_loop(
             request_full_redraw(&mut framed, &mut active_stage, size, redraw).await?;
         }
 
-        if !should_reactivate {
-            continue;
-        }
-        let (resized, held) = reactivate(
-            &mut framed,
-            &mut active_stage,
-            &activation_factory,
-            channel_ids,
-            &mut redraw,
-            image,
-        )
-        .await
-        .context("RDP deactivation-reactivation sequence")?;
-        if let Some(size) = resized {
+        if should_reactivate
+            && let Some(size) = reactivate(
+                &mut framed,
+                &mut active_stage,
+                &activation_factory,
+                channel_ids,
+                &mut redraw,
+                image,
+                &mut deferred,
+            )
+            .await
+            .context("RDP deactivation-reactivation sequence")?
+        {
             // Reactivation resets the viewer's surface; re-seed it with the pre-resize content
             // (overlap kept, new margin black) so it isn't blank until the full refresh lands.
             let keyframe = encode_resized_keyframe(image, size);
@@ -496,28 +514,6 @@ async fn active_loop(
                 return Ok(());
             }
             request_full_redraw(&mut framed, &mut active_stage, size, redraw).await?;
-        }
-
-        // What the target sent on its other channels while reactivating, in order, now that
-        // the session can take it.
-        for frame in held {
-            let outputs = active_stage
-                .process(image, ironrdp_pdu::Action::X224, &frame, None)
-                .context("processing PDU held during reactivation")?;
-            logon.observe(&outputs);
-            match process_outputs(
-                &mut framed,
-                image,
-                &mut reported_size,
-                outputs,
-                event_tx,
-                abort_rx,
-            )
-            .await
-            {
-                Ok(true) | Err(Aborted) => return Ok(()),
-                Ok(false) => {}
-            }
         }
     }
 }
@@ -681,9 +677,19 @@ struct RedrawSupport {
     suppress_output: bool,
 }
 
+/// Virtual channel frames received during a reactivation, with their arrival times
+type DeferredFrames = VecDeque<(Bytes, Option<MonotonicInstant>)>;
+
+/// A target can send virtual channel data indefinitely without completing the reactivation
+const MAX_DEFERRED_BYTES: usize = 16 * 1024 * 1024;
+
+fn is_virtual_channel_pdu(frame: &[u8], io_channel_id: u16) -> bool {
+    ironrdp_pdu::mcs::decode_send_data_indication(frame)
+        .is_ok_and(|ctx| ctx.channel_id != io_channel_id)
+}
+
 /// Drive the deactivation-reactivation sequence. Returns the new desktop size if the target
-/// came back at a different one than `image`, and what the target sent on its other channels
-/// meanwhile, for the session to process once it is active again.
+/// came back at a different one than `image`.
 async fn reactivate(
     framed: &mut Framed,
     active_stage: &mut ActiveStage,
@@ -691,19 +697,44 @@ async fn reactivate(
     channel_ids: ChannelIds,
     redraw: &mut RedrawSupport,
     image: &DecodedImage,
-) -> Result<(Option<connector::DesktopSize>, Vec<Vec<u8>>)> {
-    let mut activation = HoldChannelData {
-        activation: activation_factory.create(),
-        held: Vec::new(),
-    };
+    deferred: &mut DeferredFrames,
+) -> Result<Option<connector::DesktopSize>> {
+    let mut activation = activation_factory.create();
     let mut output = WriteBuf::new();
 
+    let mut deferred_bytes = 0_usize;
+
     loop {
-        ironrdp_tokio::single_sequence_step(framed, &mut activation, &mut output)
-            .await
-            .context("driving connection reactivation")?;
-        let held = &mut activation.held;
-        let activation = &activation.activation;
+        output.clear();
+        let written = match activation.next_pdu_hint() {
+            Some(hint) => {
+                let frame = framed
+                    .read_by_hint(hint)
+                    .await
+                    .context("reading reactivation PDU")?;
+                let received_at = framed.last_read_at();
+                // The activation sequence can only parse I/O channel PDUs. Virtual channels
+                // stay open during a reactivation, and xrdp sends on them when it resumes a
+                // session
+                if is_virtual_channel_pdu(&frame, channel_ids.io) {
+                    deferred_bytes = deferred_bytes.saturating_add(frame.len());
+                    if deferred_bytes > MAX_DEFERRED_BYTES {
+                        bail!("too much virtual channel data during reactivation");
+                    }
+                    deferred.push_back((frame, received_at));
+                    continue;
+                }
+                activation.step(&frame, received_at, &mut output)
+            }
+            None => activation.step_no_input(&mut output),
+        }
+        .context("driving connection reactivation")?;
+        if written.size().is_some() {
+            framed
+                .write_all(output.filled())
+                .await
+                .context("writing reactivation PDU")?;
+        }
 
         let ConnectionActivationState::Finalized {
             desktop_size,
@@ -742,50 +773,11 @@ async fn reactivate(
                 to = ?(desktop_size.width, desktop_size.height),
                 "target reactivated at a new desktop size"
             );
-            return Ok((Some(desktop_size), std::mem::take(held)));
+            return Ok(Some(desktop_size));
         }
 
-        return Ok((None, std::mem::take(held)));
+        return Ok(None);
     }
-}
-
-/// The activation sequence of a reactivation, holding back what the target sends on its
-/// other channels meanwhile. A target keeps using its virtual channels while it reactivates
-/// (a resize while sound plays: audio on drdynvc), and the activation sequence would decode
-/// those as Share Control PDUs and fail ("invalid pdu type"), ending the session.
-struct HoldChannelData {
-    activation: ConnectionActivationSequence,
-    held: Vec<Vec<u8>>,
-}
-
-impl Sequence for HoldChannelData {
-    fn next_pdu_hint(&self) -> Option<&dyn PduHint> {
-        self.activation.next_pdu_hint()
-    }
-
-    fn state(&self) -> &dyn State {
-        self.activation.state()
-    }
-
-    fn step(
-        &mut self,
-        input: &[u8],
-        received_at: Option<MonotonicInstant>,
-        output: &mut WriteBuf,
-    ) -> ConnectorResult<Written> {
-        if is_other_channel(input, self.activation.io_channel_id()) {
-            self.held.push(input.to_vec());
-            return Ok(Written::Nothing);
-        }
-        self.activation.step(input, received_at, output)
-    }
-}
-
-/// Whether `frame` is MCS data for a channel other than the I/O channel, which carries the
-/// activation's Share Control PDUs. Anything else is left for the sequence to judge.
-fn is_other_channel(frame: &[u8], io_channel_id: u16) -> bool {
-    ironrdp_pdu::mcs::decode_send_data_indication(frame)
-        .is_ok_and(|indication| indication.channel_id != io_channel_id)
 }
 
 /// Ask the target to repaint the whole desktop. After a resize the target only sends the
@@ -796,6 +788,7 @@ fn is_other_channel(frame: &[u8], io_channel_id: u16) -> bool {
 /// `&mut` even though only `request_full_redraw(&self)` is needed: `ActiveStage` is `Send`
 /// but not `Sync`, so a shared borrow held across the write would make the session future
 /// non-`Send`.
+#[allow(clippy::needless_pass_by_ref_mut)]
 async fn request_full_redraw(
     framed: &mut Framed,
     active_stage: &mut ActiveStage,
@@ -1352,7 +1345,31 @@ mod tests {
 
     use super::{
         GraphicsPipelineOutput, build_config, connector, encode_pointer, encode_resized_keyframe,
+        is_virtual_channel_pdu,
     };
+
+    #[test]
+    fn only_other_channels_are_kept_from_the_activation_sequence() {
+        use std::borrow::Cow;
+
+        use ironrdp_pdu::mcs::SendDataIndication;
+        use ironrdp_pdu::x224::X224;
+
+        let frame = |channel_id| {
+            // A short message's CHANNEL_PDU_HEADER. The activation sequence would decode it
+            // as a Share Control header with `pduType` 0
+            let user_data = [8, 0, 0, 0, 3, 0, 0, 0];
+            ironrdp_core::encode_vec(&X224(SendDataIndication {
+                initiator_id: 1002,
+                channel_id,
+                user_data: Cow::Borrowed(&user_data),
+            }))
+            .unwrap()
+        };
+        assert!(!is_virtual_channel_pdu(&frame(1003), 1003));
+        assert!(is_virtual_channel_pdu(&frame(1004), 1003));
+        assert!(!is_virtual_channel_pdu(&[3, 0, 0, 4], 1003));
+    }
 
     #[test]
     fn the_target_plays_sound_only_when_the_option_is_on() {
@@ -1718,10 +1735,10 @@ mod tests {
     #[test]
     fn reactivation_holds_back_data_for_other_channels() {
         // The I/O channel carries the activation; sound on drdynvc does not.
-        assert!(!super::is_other_channel(&send_data_indication(1003), 1003));
-        assert!(super::is_other_channel(&send_data_indication(1007), 1003));
+        assert!(!is_virtual_channel_pdu(&send_data_indication(1003), 1003));
+        assert!(is_virtual_channel_pdu(&send_data_indication(1007), 1003));
         // Not MCS data at all: the activation sequence decides what it is.
-        assert!(!super::is_other_channel(&[0x03, 0x00, 0x00, 0x04], 1003));
-        assert!(!super::is_other_channel(&[], 1003));
+        assert!(!is_virtual_channel_pdu(&[0x03, 0x00, 0x00, 0x04], 1003));
+        assert!(!is_virtual_channel_pdu(&[], 1003));
     }
 }

@@ -222,6 +222,19 @@ when it returns or is dropped. A deactivation-reactivation pass stays inside
 `server::preempt_tests::a_udp_accept_still_running_ends_with_its_connection` covers the
 guard.
 
+## Channel message size limits
+
+`RdpServerBuilder::with_max_static_channel_message_size` and
+`with_max_dynamic_channel_message_size` bound how much a client can make the server keep for
+one static or dynamic channel message; without them reassembly keeps up to the declared
+32-bit length, about 4 GiB per channel (GHSA-r86f-pgmf-4c7f). They rest on the
+`ironrdp-svc` / `ironrdp-dvc` forks (see their PATCHES.md). The static limit is applied to
+the channel set the acceptor hands over, since channel data is only reassembled after
+acceptance; the vendored `ironrdp-acceptor` release has no setter for it.
+
+Upstream added the same builder methods in #2430 (`5baa5e1d0`), past the snapshot; there an
+oversized dynamic channel message closes only its channel, here it ends the session.
+
 ## Manifest
 
 `Cargo.toml` is the snapshot's with the `*.workspace = true` package fields inlined, the

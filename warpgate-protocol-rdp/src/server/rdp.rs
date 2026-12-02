@@ -40,6 +40,14 @@ use crate::desktop_size::{MAX_DESKTOP_DIM, bound_desktop_size};
 #[cfg(test)]
 use crate::desktop_size::{MAX_FRAME_BYTES, MIN_DESKTOP_DIM};
 
+/// Largest message a viewer may send on a static channel. Reassembly otherwise keeps up to
+/// the client-declared 32-bit length. Clipboard content arrives as one message, so this has
+/// to fit a full-screen bitmap copied at 4K (~33 MB as a DIB).
+const MAX_STATIC_CHANNEL_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+/// Largest message a viewer may send on a dynamic channel; the biggest legitimate one is
+/// the 65,542-byte EGFX cache import offer.
+const MAX_DYNAMIC_CHANNEL_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+
 /// Run the RDP server on a dedicated thread, resolving to its result.
 ///
 /// `RdpServer::run_connection` holds `Rc`s across await points, so its future is not
@@ -172,6 +180,8 @@ where
         )
         .with_bitmap_codecs(bitmap_codecs(graphics_pipeline))
         .with_rdpdr_factory(Some(Box::new(drives)))
+        .with_max_static_channel_message_size(MAX_STATIC_CHANNEL_MESSAGE_SIZE)
+        .with_max_dynamic_channel_message_size(MAX_DYNAMIC_CHANNEL_MESSAGE_SIZE)
         .with_connection_handler(Some(Box::new(ViewerConnectionLog)));
     // Graphics move onto the UDP transport once it is up (MS-RDPEDYC 3.1.5.3 Soft-Sync);
     // the target side stays on TCP.
@@ -756,7 +766,7 @@ const fn wheel_notches(value: i16) -> i16 {
 
 /// Bit index of `button` in the viewer-side button mask (matches the browser's
 /// `MouseEvent.buttons` order).
-fn button_bit(button: MouseButton) -> u8 {
+const fn button_bit(button: MouseButton) -> u8 {
     match button {
         MouseButton::Left => 0,
         MouseButton::Middle => 1,

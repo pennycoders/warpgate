@@ -405,7 +405,7 @@ pub const fn phase_for(state: DesktopState) -> Option<LiveSessionPhase> {
 
 impl ServerMessage {
     /// `None` for state changes and the end of the session, which are reported as a session
-    /// phase instead.
+    /// phase instead, as are errors.
     pub fn from_event(event: DesktopEvent) -> Option<Self> {
         Some(match event {
             // The browser client doesn't draw the target's cursor shape, so there is nothing
@@ -469,6 +469,7 @@ impl ServerMessage {
             // Audit only: the recorder has it.
             DesktopEvent::FileTransferred(_) => return None,
             DesktopEvent::Bell => Self::Bell,
+            DesktopEvent::Error(_) => return None,
             DesktopEvent::Audio(data) => Self::Audio { data },
             DesktopEvent::MicrophoneOpen {
                 format,
@@ -479,7 +480,6 @@ impl ServerMessage {
                 frames_per_packet,
             },
             DesktopEvent::MicrophoneClose => Self::MicrophoneClose,
-            DesktopEvent::Error(message) => Self::Error { message },
         })
     }
 }

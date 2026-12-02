@@ -5,16 +5,16 @@
 
 use ironrdp_pdu::rdp::session_info::LogonInfo;
 use ironrdp_session::ActiveStageOutput;
-use uuid::Uuid;
-use warpgate_common::TargetSessionId;
-use warpgate_common::audit::AuditEvent;
+use tracing::debug;
+use warpgate_common::{TargetId, TargetSessionId, UserId};
 use warpgate_core::LogonState;
+use warpgate_core::logging::AuditEvent;
 
-pub(crate) struct LogonWatcher {
+pub struct LogonWatcher {
     pub target_session_id: TargetSessionId,
-    pub target_id: Uuid,
+    pub target_id: TargetId,
     pub target_name: String,
-    pub user_id: Uuid,
+    pub user_id: UserId,
     pub username: String,
     pub sign_in: LogonState,
 }
@@ -60,6 +60,8 @@ fn completed_logons(outputs: &[ActiveStageOutput]) -> Vec<Option<&LogonInfo>> {
                 let info = pending.take();
                 if *logon_complete {
                     logons.push(info);
+                } else {
+                    debug!("Target sent extended logon info");
                 }
             }
             _ => {}

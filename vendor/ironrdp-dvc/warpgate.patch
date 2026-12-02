@@ -1,6 +1,6 @@
-diff -ruN ironrdp-dvc-0.10.0/src/client.rs base/src/client.rs
---- ironrdp-dvc-0.10.0/src/client.rs	2026-10-31 10:52:21
-+++ base/src/client.rs	2026-10-31 10:52:21
+diff -ru ironrdp-dvc-0.10.0/src/client.rs base/src/client.rs
+--- ironrdp-dvc-0.10.0/src/client.rs	2006-07-24 04:21:28.000000000 +0300
++++ base/src/client.rs	2026-12-03 01:40:47.201316485 +0200
 @@ -568,11 +568,15 @@
  
      fn process_data(&mut self, data: DrdynvcDataPdu) -> PduResult<Vec<SvcMessage>> {
@@ -22,9 +22,9 @@ diff -ruN ironrdp-dvc-0.10.0/src/client.rs base/src/client.rs
  
          encode_dvc_messages(channel_id, messages, ChannelFlags::empty()).map_err(|e| encode_err!(e))
      }
-diff -ruN ironrdp-dvc-0.10.0/src/server.rs base/src/server.rs
---- ironrdp-dvc-0.10.0/src/server.rs	2026-11-02 16:23:23
-+++ base/src/server.rs	2026-11-02 16:23:23
+diff -ru ironrdp-dvc-0.10.0/src/server.rs base/src/server.rs
+--- ironrdp-dvc-0.10.0/src/server.rs	2006-07-24 04:21:28.000000000 +0300
++++ base/src/server.rs	2026-12-03 01:40:47.201982990 +0200
 @@ -19,6 +19,9 @@
  
  pub trait DvcServerProcessor: DvcProcessor {}
@@ -35,24 +35,39 @@ diff -ruN ironrdp-dvc-0.10.0/src/server.rs base/src/server.rs
  #[derive(Debug, Copy, Clone, PartialEq, Eq)]
  enum ChannelState {
      Pending,
-@@ -147,6 +150,8 @@
+@@ -147,6 +150,9 @@
      soft_sync_state: SoftSyncState,
      outgoing_tunnel_channels: BTreeMap<u32, SoftSyncTunnelType>,
      incoming_tunnel_channels: BTreeMap<u32, SoftSyncTunnelType>,
++    max_message_size: Option<usize>,
 +    /// Channels the server closed whose Close response has not arrived yet.
 +    closing_channels: BTreeSet<u32>,
  }
  
  impl fmt::Debug for DrdynvcServer {
-@@ -174,6 +179,7 @@
+@@ -174,9 +180,21 @@
              soft_sync_state: SoftSyncState::Idle,
              outgoing_tunnel_channels: BTreeMap::new(),
              incoming_tunnel_channels: BTreeMap::new(),
++            max_message_size: None,
 +            closing_channels: BTreeSet::new(),
          }
      }
  
-@@ -296,10 +302,20 @@
++    /// Bounds the messages of every dynamic channel. A message whose declared length is over
++    /// the limit fails [`SvcProcessor::process`] before any fragment is kept. An unfragmented
++    /// message is bounded by the DRDYNVC static channel's own limit, and reassembly never
++    /// keeps more than the declared length.
++    #[must_use]
++    pub fn with_max_message_size(mut self, max_message_size: usize) -> Self {
++        self.max_message_size = Some(max_message_size);
++        self
++    }
++
+     pub fn get_channel_id_by_type<T>(&self) -> Option<u32>
+     where
+         T: DvcServerProcessor + 'static,
+@@ -296,10 +314,20 @@
          })
      }
  
@@ -73,10 +88,11 @@ diff -ruN ironrdp-dvc-0.10.0/src/server.rs base/src/server.rs
          Some(
              SvcMessage::from(DrdynvcServerPdu::Close(ClosePdu::new(channel_id)))
                  .with_flags(ChannelFlags::SHOW_PROTOCOL),
-@@ -388,6 +404,13 @@
+@@ -388,7 +416,16 @@
          let DrdynvcClientPdu::Data(data) = pdu else {
              return Err(pdu_other_err!("only DVC data is permitted on a multitransport tunnel"));
          };
+-        if !self.incoming_tunnel_channels.contains_key(&data.channel_id()) {
 +        if self.closing_channels.contains(&data.channel_id()) {
 +            debug!(
 +                channel_id = data.channel_id(),
@@ -84,10 +100,13 @@ diff -ruN ironrdp-dvc-0.10.0/src/server.rs base/src/server.rs
 +            );
 +            return Ok(Vec::new());
 +        }
-         if !self.incoming_tunnel_channels.contains_key(&data.channel_id()) {
++        if self.dynamic_channels.get(data.channel_id()).is_some()
++            && !self.incoming_tunnel_channels.contains_key(&data.channel_id())
++        {
              return Err(pdu_other_err!(
                  "received tunneled data for a channel not selected by Soft-Sync"
-@@ -398,7 +421,17 @@
+             ));
+@@ -398,7 +435,27 @@
  
      fn process_data(&mut self, data: crate::pdu::DrdynvcDataPdu) -> PduResult<Vec<SvcMessage>> {
          let channel_id = data.channel_id();
@@ -103,10 +122,20 @@ diff -ruN ironrdp-dvc-0.10.0/src/server.rs base/src/server.rs
 +            }
 +            return Ok(Vec::new());
 +        };
++        let declared_length = match &data {
++            crate::pdu::DrdynvcDataPdu::DataFirst(first) => Some(first.length()),
++            crate::pdu::DrdynvcDataPdu::DataFirstCompressed(first) => Some(first.length()),
++            crate::pdu::DrdynvcDataPdu::Data(_) | crate::pdu::DrdynvcDataPdu::DataCompressed(_) => None,
++        };
++        if let (Some(max_message_size), Some(length)) = (self.max_message_size, declared_length) {
++            if usize::try_from(length).map_or(true, |length| length > max_message_size) {
++                return Err(pdu_other_err!("dynamic channel message exceeds the maximum message size"));
++            }
++        }
          if c.state != ChannelState::Opened {
              debug!(?channel_id, ?c.state, "Invalid channel state");
              return Err(pdu_other_err!("invalid channel state"));
-@@ -493,6 +526,14 @@
+@@ -493,6 +550,14 @@
              DrdynvcClientPdu::Create(create_resp) => {
                  debug!("Got DVC Create Response PDU: {create_resp:?}");
                  let id = create_resp.channel_id();
@@ -121,7 +150,7 @@ diff -ruN ironrdp-dvc-0.10.0/src/server.rs base/src/server.rs
                  let c = self.channel_by_id(id).map_err(|e| decode_err!(e))?;
                  if c.state != ChannelState::Creation {
                      return Err(pdu_other_err!("invalid channel state"));
-@@ -514,7 +555,13 @@
+@@ -514,10 +579,18 @@
              DrdynvcClientPdu::Close(close) => {
                  debug!("Got DVC Close PDU: {close:?}");
                  let channel_id = close.channel_id();
@@ -135,8 +164,14 @@ diff -ruN ironrdp-dvc-0.10.0/src/server.rs base/src/server.rs
 +                }
              }
              DrdynvcClientPdu::Data(data) => {
-                 if self.incoming_tunnel_channels.contains_key(&data.channel_id()) {
-@@ -566,6 +613,153 @@
+-                if self.incoming_tunnel_channels.contains_key(&data.channel_id()) {
++                if self.incoming_tunnel_channels.contains_key(&data.channel_id())
++                    && self.dynamic_channels.get(data.channel_id()).is_some()
++                {
+                     return Err(pdu_other_err!("received TCP data for a channel selected by Soft-Sync"));
+                 }
+                 resp.extend(self.process_data(data)?);
+@@ -566,6 +639,153 @@
  
      impl DvcServerProcessor for TestDvc {}
  
@@ -290,3 +325,25 @@ diff -ruN ironrdp-dvc-0.10.0/src/server.rs base/src/server.rs
      #[test]
      fn soft_sync_rejects_tunnel_data_until_the_client_responds() {
          let mut server = DrdynvcServer::new();
+@@ -597,6 +817,21 @@
+     }
+ 
+     #[test]
++    fn max_message_size_rejects_an_oversized_declared_length() {
++        let mut server = DrdynvcServer::new().with_max_message_size(1024);
++        let channel_id = server.dynamic_channels.insert_channel(TestDvc, ChannelState::Opened);
++        let data_first = |length| {
++            ironrdp_core::encode_vec(&DrdynvcClientPdu::Data(crate::pdu::DrdynvcDataPdu::DataFirst(
++                crate::pdu::DataFirstPdu::new(channel_id, length, alloc::vec![0; 16]),
++            )))
++            .unwrap()
++        };
++
++        assert!(server.process(&data_first(1024)).is_ok());
++        assert!(server.process(&data_first(u32::MAX)).is_err());
++    }
++
++    #[test]
+     fn soft_sync_response_does_not_change_the_outgoing_tunnel() {
+         let mut server = DrdynvcServer::new();
+         let channel_id = server.dynamic_channels.insert_channel(TestDvc, ChannelState::Opened);

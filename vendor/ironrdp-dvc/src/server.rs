@@ -150,6 +150,7 @@ pub struct DrdynvcServer {
     soft_sync_state: SoftSyncState,
     outgoing_tunnel_channels: BTreeMap<u32, SoftSyncTunnelType>,
     incoming_tunnel_channels: BTreeMap<u32, SoftSyncTunnelType>,
+    max_message_size: Option<usize>,
     /// Channels the server closed whose Close response has not arrived yet.
     closing_channels: BTreeSet<u32>,
 }
@@ -179,8 +180,19 @@ impl DrdynvcServer {
             soft_sync_state: SoftSyncState::Idle,
             outgoing_tunnel_channels: BTreeMap::new(),
             incoming_tunnel_channels: BTreeMap::new(),
+            max_message_size: None,
             closing_channels: BTreeSet::new(),
         }
+    }
+
+    /// Bounds the messages of every dynamic channel. A message whose declared length is over
+    /// the limit fails [`SvcProcessor::process`] before any fragment is kept. An unfragmented
+    /// message is bounded by the DRDYNVC static channel's own limit, and reassembly never
+    /// keeps more than the declared length.
+    #[must_use]
+    pub fn with_max_message_size(mut self, max_message_size: usize) -> Self {
+        self.max_message_size = Some(max_message_size);
+        self
     }
 
     pub fn get_channel_id_by_type<T>(&self) -> Option<u32>
@@ -432,6 +444,16 @@ impl DrdynvcServer {
             }
             return Ok(Vec::new());
         };
+        let declared_length = match &data {
+            crate::pdu::DrdynvcDataPdu::DataFirst(first) => Some(first.length()),
+            crate::pdu::DrdynvcDataPdu::DataFirstCompressed(first) => Some(first.length()),
+            crate::pdu::DrdynvcDataPdu::Data(_) | crate::pdu::DrdynvcDataPdu::DataCompressed(_) => None,
+        };
+        if let (Some(max_message_size), Some(length)) = (self.max_message_size, declared_length) {
+            if usize::try_from(length).map_or(true, |length| length > max_message_size) {
+                return Err(pdu_other_err!("dynamic channel message exceeds the maximum message size"));
+            }
+        }
         if c.state != ChannelState::Opened {
             debug!(?channel_id, ?c.state, "Invalid channel state");
             return Err(pdu_other_err!("invalid channel state"));
@@ -788,6 +810,21 @@ mod tests {
 
         server.close_channel(channel_id).unwrap();
         assert!(server.request_reliable_udp(alloc::vec![channel_id]).is_err());
+    }
+
+    #[test]
+    fn max_message_size_rejects_an_oversized_declared_length() {
+        let mut server = DrdynvcServer::new().with_max_message_size(1024);
+        let channel_id = server.dynamic_channels.insert_channel(TestDvc, ChannelState::Opened);
+        let data_first = |length| {
+            ironrdp_core::encode_vec(&DrdynvcClientPdu::Data(crate::pdu::DrdynvcDataPdu::DataFirst(
+                crate::pdu::DataFirstPdu::new(channel_id, length, alloc::vec![0; 16]),
+            )))
+            .unwrap()
+        };
+
+        assert!(server.process(&data_first(1024)).is_ok());
+        assert!(server.process(&data_first(u32::MAX)).is_err());
     }
 
     #[test]

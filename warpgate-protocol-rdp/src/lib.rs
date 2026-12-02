@@ -1,4 +1,5 @@
-#![feature(once_cell_try)]
+#![cfg_attr(feature = "openssl-tls", feature(once_cell_try))]
+#![recursion_limit = "256"]
 //! In-workspace RDP integration for Warpgate.
 //!
 //! [`client`] drives IronRDP against a target host; [`server`] runs IronRDP's server state
@@ -26,7 +27,7 @@ use futures::future::BoxFuture;
 pub use server::bind_server;
 use tokio::sync::mpsc::{channel, unbounded_channel};
 use tracing::{Instrument, error, info_span};
-use warpgate_common::{ListenEndpoint, Protocol, SecretResolver, TargetRdpOptions, WarpgateError};
+use warpgate_common::{ListenEndpoint, Protocol, SecretResolver, TargetRdpOptions};
 use warpgate_core::{
     AdmittedTarget, DESKTOP_INPUT_CHANNEL_CAPACITY, DesktopClientHandles, DesktopEvent,
     DesktopInput, DesktopState, LogonState, ProtocolServer, Services,
@@ -90,7 +91,7 @@ pub fn connect(
     admitted: AdmittedTarget<TargetRdpOptions>,
     size: (u16, u16),
     secrets: Arc<dyn SecretResolver>,
-) -> Result<DesktopClientHandles, WarpgateError> {
+) -> DesktopClientHandles {
     connect_with_drives(admitted, size, secrets, None)
 }
 
@@ -101,7 +102,7 @@ pub(crate) fn connect_with_drives(
     size: (u16, u16),
     secrets: Arc<dyn SecretResolver>,
     viewer_drives: Option<server::ViewerDrives>,
-) -> Result<DesktopClientHandles, WarpgateError> {
+) -> DesktopClientHandles {
     let target_session_id = admitted.id();
     let (user_info, target) = admitted.into_approved().into_parts();
     let (target, options) = target.into_parts();
@@ -163,7 +164,8 @@ pub(crate) fn connect_with_drives(
             )
             .await
             {
-                let _ = event_tx.send(DesktopEvent::backend_error(&error)).await;
+                let error = Arc::new(error);
+                let _ = event_tx.send(DesktopEvent::Error(error.clone())).await;
                 error!("RDP client failed: {:#}", anyhow::Error::from(error));
             }
             let _ = event_tx
@@ -173,10 +175,10 @@ pub(crate) fn connect_with_drives(
         .instrument(span),
     );
 
-    Ok(DesktopClientHandles {
+    DesktopClientHandles {
         event_rx,
         input_tx,
         abort_tx,
         logon_state: sign_in,
-    })
+    }
 }

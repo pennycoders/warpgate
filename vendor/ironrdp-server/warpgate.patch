@@ -1,6 +1,6 @@
-diff -ruN ironrdp-server-1f4dee6b/src/builder.rs base/src/builder.rs
---- ironrdp-server-1f4dee6b/src/builder.rs
-+++ base/src/builder.rs
+diff -ru ironrdp-server-0.14.0/src/builder.rs base/src/builder.rs
+--- ironrdp-server-0.14.0/src/builder.rs	2006-07-24 04:21:28.000000000 +0300
++++ base/src/builder.rs	2026-12-03 01:40:47.203123789 +0200
 @@ -16,6 +16,7 @@
      RdpServerSecurity, StaticChannelFactory,
  };
@@ -9,34 +9,62 @@ diff -ruN ironrdp-server-1f4dee6b/src/builder.rs base/src/builder.rs
  #[cfg(feature = "usb")]
  use crate::urbdrc::DeviceFactory;
  use crate::{
-@@ -65,6 +66,7 @@
+@@ -65,6 +66,9 @@
      remotefx_quant: Quant,
      remotefx_entropy_coder: Option<EntropyBits>,
      udp_bind_addr: Option<SocketAddr>,
++    max_static_channel_message_size: Option<usize>,
++    max_dynamic_channel_message_size: Option<usize>,
 +    udp_sideband: Option<Arc<dyn UdpSideband>>,
  }
  
  pub struct RdpServerBuilder<State> {
-@@ -180,6 +182,7 @@
+@@ -180,6 +184,9 @@
                  remotefx_quant: Quant::default(),
                  remotefx_entropy_coder: None,
                  udp_bind_addr: None,
++                max_static_channel_message_size: None,
++                max_dynamic_channel_message_size: None,
 +                udp_sideband: None,
              },
          }
      }
-@@ -216,6 +219,7 @@
+@@ -216,6 +223,9 @@
                  remotefx_quant: Quant::default(),
                  remotefx_entropy_coder: None,
                  udp_bind_addr: None,
++                max_static_channel_message_size: None,
++                max_dynamic_channel_message_size: None,
 +                udp_sideband: None,
              },
          }
      }
-@@ -471,6 +475,23 @@
+@@ -471,6 +481,45 @@
          self
      }
  
++    /// Bounds the messages a client sends on each static channel. A message over the limit,
++    /// declared or received, ends the session. Clipboard content travels as one message, so
++    /// the limit must exceed the largest clipboard payload worth supporting. Without a dynamic
++    /// channel limit, it also bounds each DRDYNVC PDU, which a conforming client keeps under
++    /// 1,600 bytes.
++    ///
++    /// Unset by default: a message is bounded only by its declared length, up to 4 GiB.
++    pub fn with_max_static_channel_message_size(mut self, max_message_size: usize) -> Self {
++        self.state.max_static_channel_message_size = Some(max_message_size);
++        self
++    }
++
++    /// Bounds the messages a client sends on each dynamic channel; a declared length over the
++    /// limit ends the session. It must cover the largest legitimate message of every attached
++    /// dynamic channel, e.g. a 65,542-byte EGFX cache import offer.
++    ///
++    /// Unset by default: a message is bounded only by its declared length, up to 4 GiB.
++    pub fn with_max_dynamic_channel_message_size(mut self, max_message_size: usize) -> Self {
++        self.state.max_dynamic_channel_message_size = Some(max_message_size);
++        self
++    }
++
 +    /// Offer UDP multitransport like [`Self::with_udp_transport`], over a UDP
 +    /// port the embedder listens on and demultiplexes itself instead of a
 +    /// socket per connection.
@@ -57,17 +85,19 @@ diff -ruN ironrdp-server-1f4dee6b/src/builder.rs base/src/builder.rs
      pub fn build(self) -> RdpServer {
          let mut server = RdpServer::new(
              RdpServerOptions {
-@@ -483,6 +504,7 @@
+@@ -483,6 +532,9 @@
                  remotefx_quant: self.state.remotefx_quant,
                  remotefx_entropy_coder: self.state.remotefx_entropy_coder,
                  udp_bind_addr: self.state.udp_bind_addr,
++                max_static_channel_message_size: self.state.max_static_channel_message_size,
++                max_dynamic_channel_message_size: self.state.max_dynamic_channel_message_size,
 +                udp_sideband: self.state.udp_sideband,
              },
              self.state.handler,
              self.state.display,
-diff -ruN ironrdp-server-1f4dee6b/src/capabilities.rs base/src/capabilities.rs
---- ironrdp-server-1f4dee6b/src/capabilities.rs
-+++ base/src/capabilities.rs
+diff -ru ironrdp-server-0.14.0/src/capabilities.rs base/src/capabilities.rs
+--- ironrdp-server-0.14.0/src/capabilities.rs	2006-07-24 04:21:28.000000000 +0300
++++ base/src/capabilities.rs	2026-12-03 01:40:25.054549810 +0200
 @@ -1,4 +1,4 @@
 -use ironrdp_pdu::rdp::capability_sets::{self, GeneralExtraFlags};
 +use ironrdp_pdu::rdp::capability_sets::{self, GeneralExtraFlags, MajorPlatformType, MinorPlatformType};
@@ -85,9 +115,9 @@ diff -ruN ironrdp-server-1f4dee6b/src/capabilities.rs base/src/capabilities.rs
          extra_flags: GeneralExtraFlags::FASTPATH_OUTPUT_SUPPORTED,
          // Advertise that the server handles `SuppressOutput` and
          // `RefreshRectangle` (per MS-RDPBCGR 2.2.7.1.1) — spec-compliant
-diff -ruN ironrdp-server-1f4dee6b/src/display.rs base/src/display.rs
---- ironrdp-server-1f4dee6b/src/display.rs
-+++ base/src/display.rs
+diff -ru ironrdp-server-0.14.0/src/display.rs base/src/display.rs
+--- ironrdp-server-0.14.0/src/display.rs	2006-07-24 04:21:28.000000000 +0300
++++ base/src/display.rs	2026-12-03 01:40:25.054775436 +0200
 @@ -329,6 +329,19 @@
      /// and then signals the event loop via `ServerEvent::Egfx`.
      #[cfg(feature = "egfx")]
@@ -117,9 +147,9 @@ diff -ruN ironrdp-server-1f4dee6b/src/display.rs base/src/display.rs
              .finish_non_exhaustive()
      }
  }
-diff -ruN ironrdp-server-1f4dee6b/src/encoder/bitmap.rs base/src/encoder/bitmap.rs
---- ironrdp-server-1f4dee6b/src/encoder/bitmap.rs
-+++ base/src/encoder/bitmap.rs
+diff -ru ironrdp-server-0.14.0/src/encoder/bitmap.rs base/src/encoder/bitmap.rs
+--- ironrdp-server-0.14.0/src/encoder/bitmap.rs	2006-07-24 04:21:28.000000000 +0300
++++ base/src/encoder/bitmap.rs	2026-12-03 01:40:25.055135022 +0200
 @@ -1,6 +1,6 @@
 -use core::num::NonZeroUsize;
 +use core::iter;
@@ -209,9 +239,9 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/bitmap.rs base/src/encoder/bitmap.
                  }),
                  bitmap_data: &self.buffer[..len],
              };
-diff -ruN ironrdp-server-1f4dee6b/src/encoder/fast_path.rs base/src/encoder/fast_path.rs
---- ironrdp-server-1f4dee6b/src/encoder/fast_path.rs
-+++ base/src/encoder/fast_path.rs
+diff -ru ironrdp-server-0.14.0/src/encoder/fast_path.rs base/src/encoder/fast_path.rs
+--- ironrdp-server-0.14.0/src/encoder/fast_path.rs	2006-07-24 04:21:28.000000000 +0300
++++ base/src/encoder/fast_path.rs	2026-12-03 01:40:25.055265231 +0200
 @@ -4,7 +4,8 @@
  use ironrdp_pdu::{Encode as _, WriteCursor};
  
@@ -240,9 +270,9 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/fast_path.rs base/src/encoder/fast
              0 => None,
  
              1..=MAX_FASTPATH_UPDATE_SIZE => {
-diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/src/encoder/mod.rs
---- ironrdp-server-1f4dee6b/src/encoder/mod.rs
-+++ base/src/encoder/mod.rs
+diff -ru ironrdp-server-0.14.0/src/encoder/mod.rs base/src/encoder/mod.rs
+--- ironrdp-server-0.14.0/src/encoder/mod.rs	2006-07-24 04:21:28.000000000 +0300
++++ base/src/encoder/mod.rs	2026-12-03 01:40:25.055408440 +0200
 @@ -16,6 +16,8 @@
  use tracing::{debug, warn};
  
@@ -687,9 +717,9 @@ diff -ruN ironrdp-server-1f4dee6b/src/encoder/mod.rs base/src/encoder/mod.rs
      }
  }
  
-diff -ruN ironrdp-server-1f4dee6b/src/lib.rs base/src/lib.rs
---- ironrdp-server-1f4dee6b/src/lib.rs
-+++ base/src/lib.rs
+diff -ru ironrdp-server-0.14.0/src/lib.rs base/src/lib.rs
+--- ironrdp-server-0.14.0/src/lib.rs	2006-07-24 04:21:28.000000000 +0300
++++ base/src/lib.rs	2026-12-03 01:40:25.056363405 +0200
 @@ -28,6 +28,7 @@
  mod urbdrc;
  
@@ -725,9 +755,9 @@ diff -ruN ironrdp-server-1f4dee6b/src/lib.rs base/src/lib.rs
  pub use sound::{RdpsndServerHandler, RdpsndServerMessage, SoundServerFactory};
  #[cfg(feature = "usb")]
  pub use urbdrc::{
-diff -ruN ironrdp-server-1f4dee6b/src/multitransport.rs base/src/multitransport.rs
---- ironrdp-server-1f4dee6b/src/multitransport.rs
-+++ base/src/multitransport.rs
+diff -ru ironrdp-server-0.14.0/src/multitransport.rs base/src/multitransport.rs
+--- ironrdp-server-0.14.0/src/multitransport.rs	2006-07-24 04:21:28.000000000 +0300
++++ base/src/multitransport.rs	2026-12-03 01:40:25.056667907 +0200
 @@ -9,14 +9,20 @@
  //!
  //! [MS-RDPBCGR]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/b8e7c588-51cb-455b-bb73-92d480903133
@@ -1306,9 +1336,9 @@ diff -ruN ironrdp-server-1f4dee6b/src/multitransport.rs base/src/multitransport.
 +        assert!(result.is_none());
 +    }
  }
-diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
---- ironrdp-server-1f4dee6b/src/server.rs
-+++ base/src/server.rs
+diff -ru ironrdp-server-0.14.0/src/server.rs base/src/server.rs
+--- ironrdp-server-0.14.0/src/server.rs	2006-07-24 04:21:28.000000000 +0300
++++ base/src/server.rs	2026-12-03 01:40:47.206670479 +0200
 @@ -20,7 +20,7 @@
  use ironrdp_cliprdr::CliprdrServer;
  use ironrdp_cliprdr::backend::ClipboardMessage;
@@ -1399,10 +1429,14 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
          }
      }
  }
-@@ -736,9 +780,18 @@
+@@ -736,9 +780,22 @@
      /// multitransport is offered. `None` disables the feature entirely. Set
      /// via [`RdpServerBuilder::with_udp_transport`](crate::RdpServerBuilder::with_udp_transport).
      pub udp_bind_addr: Option<SocketAddr>,
++    /// See [`RdpServerBuilder::with_max_static_channel_message_size`](crate::RdpServerBuilder::with_max_static_channel_message_size).
++    pub max_static_channel_message_size: Option<usize>,
++    /// See [`RdpServerBuilder::with_max_dynamic_channel_message_size`](crate::RdpServerBuilder::with_max_dynamic_channel_message_size).
++    pub max_dynamic_channel_message_size: Option<usize>,
 +    /// The embedder's own UDP listener for the sideband multitransport
 +    /// transport, used instead of [`Self::udp_bind_addr`] when set. Set via
 +    /// [`RdpServerBuilder::with_udp_sideband`](crate::RdpServerBuilder::with_udp_sideband).
@@ -1418,7 +1452,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
      /// Default [MultifragmentUpdate] max reassembly buffer size (8 MB).
      ///
      /// Advertised to the client during capability exchange as the largest
-@@ -958,6 +1011,39 @@
+@@ -958,6 +1015,39 @@
      }
  }
  
@@ -1458,7 +1492,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
  #[cfg(feature = "usb")]
  #[derive(Default)]
  struct ServerUsbManager {
-@@ -1446,6 +1532,14 @@
+@@ -1446,6 +1536,14 @@
      Rdpsnd(RdpsndServerMessage),
      Rdpdr(RdpdrServerMessage),
      Rdpeai(RdpeaiServerMessage),
@@ -1473,7 +1507,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
      Echo(EchoServerMessage),
      SetCredentials(Credentials),
      /// Replace or clear the Server Auto-Reconnect Cookie.
-@@ -1479,6 +1573,8 @@
+@@ -1479,6 +1577,8 @@
              Self::Rdpsnd(..) => f.write_str("Rdpsnd(..)"),
              Self::Rdpdr(..) => f.write_str("Rdpdr(..)"),
              Self::Rdpeai(..) => f.write_str("Rdpeai(..)"),
@@ -1482,7 +1516,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
              Self::Echo(..) => f.write_str("Echo(..)"),
              Self::SetCredentials(..) => f.write_str("SetCredentials(..)"),
              Self::SetAutoReconnectCookie(Some(..)) => f.write_str("SetAutoReconnectCookie(Some(..))"),
-@@ -1628,7 +1724,7 @@
+@@ -1628,7 +1728,7 @@
          capabilities: Vec<CapabilitySet>,
          creds: Option<Credentials>,
          honor_client_desktop_size: Option<DesktopSize>,
@@ -1491,7 +1525,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
          credentials_handler: ServerCredentialsHandler,
      ) -> Self {
          let mut acceptor = Acceptor::new(security.flag(), desktop_size, capabilities, creds);
-@@ -1636,7 +1732,7 @@
+@@ -1636,7 +1736,7 @@
          // Multitransport requires Enhanced Security: `RdpServerSecurity::None`
          // has nothing to authenticate the sideband transport's TLS with, and
          // matches the reference client's own Enhanced-Security-only gate.
@@ -1500,7 +1534,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
              // SOFT_SYNC_TCP_TO_UDP is included alongside the transport type
              // itself: Without it, Soft-Sync is never negotiated (MS-RDPEDYC
              // 3.1.5.3 requires both peers to advertise it), and
-@@ -1755,6 +1851,30 @@
+@@ -1755,6 +1855,30 @@
      authenticated_credentials: Option<Credentials>,
  }
  
@@ -1531,7 +1565,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
  /// State that belongs to a single client connection.
  ///
  /// Created when a [`NegotiatedConnection`] enters finalization and dropped
-@@ -1827,6 +1947,13 @@
+@@ -1827,6 +1951,13 @@
      /// eligible for the hourly update when cookies are on request (see
      /// [`RdpServer::set_auto_reconnect_on_request`]).
      auto_reconnect_issued: bool,
@@ -1545,7 +1579,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
  }
  
  impl ConnectionState {
-@@ -1839,6 +1966,8 @@
+@@ -1839,6 +1970,8 @@
              autodetect: self.autodetect_handles.clone(),
              #[cfg(feature = "egfx")]
              gfx_handle: self.gfx_handle.clone(),
@@ -1554,7 +1588,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
          }
      }
  
-@@ -1852,6 +1981,42 @@
+@@ -1852,6 +1985,42 @@
          self.static_channels.get_channel_id_by_type::<T>()
      }
  
@@ -1597,7 +1631,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
      #[cfg(feature = "usb")]
      fn remove_usb_device(&mut self, dvc_id: DynamicChannelId) {
          let Some(device) = self.usb_man.router.remove(&dvc_id) else {
-@@ -2091,7 +2256,7 @@
+@@ -2091,7 +2260,7 @@
          capabilities,
          ctx.creds.clone(),
          ctx.opts.honor_client_desktop_size,
@@ -1606,7 +1640,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
          ServerCredentialsHandler {
              validator: ctx.credential_validator.clone(),
              require_authenticated: ctx.requires_authenticated_credentials,
-@@ -2714,7 +2879,7 @@
+@@ -2714,7 +2883,7 @@
          };
          let dvc = if let Some(monitor_count) = display_control_monitors {
              let dcs_backend = DisplayControlBackend::new(Arc::clone(&self.display), monitor_count);
@@ -1615,7 +1649,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
          } else {
              dvc
          };
-@@ -2730,9 +2895,12 @@
+@@ -2730,9 +2899,12 @@
              dvc
          };
  
@@ -1631,7 +1665,18 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
          } else {
              dvc
          };
-@@ -2786,6 +2954,9 @@
+@@ -2763,6 +2935,10 @@
+             dvc
+         };
+ 
++        let dvc = match self.opts.max_dynamic_channel_message_size {
++            Some(max_message_size) => dvc.with_max_message_size(max_message_size),
++            None => dvc,
++        };
+         acceptor.attach_static_channel(dvc);
+ 
+         for factory in &self.static_channel_factories {
+@@ -2786,6 +2962,9 @@
              egfx_on_udp: false,
              early_tunnel_payloads: VecDeque::new(),
              auto_reconnect_issued: false,
@@ -1641,7 +1686,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
          }
      }
  
-@@ -3022,7 +3193,7 @@
+@@ -3022,7 +3201,7 @@
              capabilities,
              self.creds.clone(),
              self.opts.honor_client_desktop_size,
@@ -1650,7 +1695,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
              ServerCredentialsHandler {
                  validator: self.credential_validator.clone(),
                  require_authenticated: self.connection_binder.is_some(),
-@@ -3816,6 +3987,25 @@
+@@ -3816,6 +3995,25 @@
                          .await?;
                  }
                  ServerEvent::Rdpsnd(s) => {
@@ -1676,7 +1721,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
                      let Some(rdpsnd) = conn.get_svc_processor::<RdpsndServer>() else {
                          warn!("No rdpsnd channel, dropping event");
                          continue;
-@@ -3955,6 +4145,7 @@
+@@ -3955,6 +4153,7 @@
                              input_buffer,
                              output_buffer_length,
                          ),
@@ -1684,7 +1729,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
                      }
                      .map_err_kind("failed to send rdpdr event", ServerErrorKind::Pdu)?;
                      let channel_id = conn
-@@ -3967,15 +4158,69 @@
+@@ -3967,15 +4166,69 @@
                          .await
                          .map_err(|e| ServerError::io("write_all", e))?;
                  }
@@ -1698,8 +1743,9 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
                      let Some(drdynvc) = conn.get_svc_processor::<dvc::DrdynvcServer>() else {
 -                        warn!("No drdynvc channel, dropping AUDIO_INPUT event");
 +                        warn!("No drdynvc channel, not opening AUDIO_INPUT");
-+                        continue;
-+                    };
+                         continue;
+                     };
+-                    let Some(channel_id) = drdynvc.get_channel_id_by_type::<RdpeaiServer>() else {
 +                    if current.is_some_and(|id| drdynvc.is_channel_opened(id)) {
 +                        continue;
 +                    }
@@ -1731,9 +1777,8 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
 +                        .and_then(|drdynvc| drdynvc.close_channel(channel_id))
 +                    else {
 +                        // The client closed it already, or declined it.
-                         continue;
-                     };
--                    let Some(channel_id) = drdynvc.get_channel_id_by_type::<RdpeaiServer>() else {
++                        continue;
++                    };
 +                    debug!(channel_id, "Closing AUDIO_INPUT");
 +                    let drdynvc_channel_id = conn
 +                        .get_channel_id_by_type::<dvc::DrdynvcServer>()
@@ -1757,7 +1802,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
                      // dvc_by_id_mut already returns None for a channel that isn't yet
                      // Opened, and that case is handled just below; a separate
                      // is_channel_opened check here would only duplicate it.
-@@ -4737,6 +4982,7 @@
+@@ -4737,6 +4990,7 @@
          let udp_transport_for_events = Rc::clone(&udp_transport);
          let udp_transport_for_pdus = Rc::clone(&udp_transport);
          let mut cliprdr_writer = writer.clone();
@@ -1765,7 +1810,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
          let write_counter = writer.write_counter();
          let ev_receiver = Arc::clone(&self.ev_receiver);
          let s = Rc::new(Mutex::new((self, conn)));
-@@ -4965,7 +5211,8 @@
+@@ -4965,7 +5219,8 @@
              // an accepted narrow-window tradeoff; the alternative is
              // persisting in-flight `JoinHandle`s across reactivation, which
              // this integration does not attempt. The orphaned task also keeps
@@ -1775,7 +1820,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
              // connection's own bind attempt during that window can collide
              // with it too, not only a concurrently preempted session's (see
              // `multitransport::accept`'s own doc comment on that failure
-@@ -5061,17 +5308,32 @@
+@@ -5061,17 +5316,32 @@
              }
          };
  
@@ -1816,7 +1861,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
          state
      }
  
-@@ -5166,6 +5428,7 @@
+@@ -5166,26 +5436,11 @@
                          })
                          .map(|cluster| cluster.redirected_session_id),
                      password_cookie: result.password_cookie.clone(),
@@ -1824,7 +1869,37 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
                  });
              });
          }
-@@ -5208,10 +5471,12 @@
+ 
+-        if !result.input_events.is_empty() {
+-            debug!("Handling input event backlog from acceptor sequence");
+-            // Set on a reactivation pass, where EGFX may already be on the tunnel.
+-            let current_udp_transport = udp_transport.borrow().clone();
+-            self.handle_input_backlog(
+-                conn,
+-                writer,
+-                result.io_channel_id,
+-                result.user_channel_id,
+-                result.message_channel_id,
+-                result.input_events,
+-                current_udp_transport.as_ref(),
+-            )
+-            .await?;
+-        }
+-
+         #[cfg(feature = "egfx")]
+         if let Some(gfx_handle) = conn.gfx_handle.as_ref() {
+             let mut server = gfx_handle
+@@ -5199,6 +5454,9 @@
+             server.set_client_frame_ack_limit(core_limit);
+         }
+         conn.static_channels = result.static_channels;
++        if let Some(max_message_size) = self.opts.max_static_channel_message_size {
++            conn.static_channels.set_max_message_size(max_message_size);
++        }
+         conn.client_supports_heartbeat = result
+             .client_early_capability_flags
+             .contains(ironrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU);
+@@ -5224,10 +5482,12 @@
          let mut update_codecs = UpdateEncoderCodecs::new();
          let mut surface_flags = CmdFlags::empty();
          let mut pointer_cache_size: u16 = 0;
@@ -1837,7 +1912,33 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
          for c in result.capabilities {
              match c {
                  CapabilitySet::General(c) => {
-@@ -5293,6 +5558,7 @@
+@@ -5239,7 +5499,6 @@
+                 CapabilitySet::Bitmap(b) => {
+                     if !b.desktop_resize_flag {
+                         debug!("Desktop resize is not supported by the client");
+-                        continue;
+                     }
+ 
+                     let client_size = DesktopSize {
+@@ -5250,12 +5509,12 @@
+ 
+                     // It's problematic when the client didn't resize, as we send bitmap updates that don't fit.
+                     // The client will likely drop the connection.
+-                    if client_size.width < display_size.width || client_size.height < display_size.height {
++                    if (!b.desktop_resize_flag && client_size != display_size)
++                        || client_size.width < display_size.width
++                        || client_size.height < display_size.height
++                    {
+                         // TODO: we may have different behaviour instead, such as clipping or scaling?
+-                        warn!(
+-                            "Client size doesn't fit the server size: {:?} < {:?}",
+-                            client_size, display_size
+-                        );
++                        warn!(?client_size, ?display_size, "Client size differs from the server size");
+                     }
+                 }
+                 CapabilitySet::SurfaceCommands(c) => {
+@@ -5310,6 +5569,7 @@
                      // must not reference a cache slot via CachedPointer either, since nothing
                      // else in this crate populates that cache via the Color Pointer Update.
                      pointer_cache_size = p.pointer_cache_size;
@@ -1845,7 +1946,28 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
                  }
                  CapabilitySet::LargePointer(lp) => {
                      // MS-RDPBCGR 2.2.7.2.7: LARGE_POINTER_FLAG_96x96 raises the Color/New
-@@ -5327,10 +5593,13 @@
+@@ -5323,15 +5583,34 @@
+             }
+         }
+ 
++        if !result.input_events.is_empty() {
++            debug!("Handling input event backlog from acceptor sequence");
++            // Set on a reactivation pass, where EGFX may already be on the tunnel.
++            let current_udp_transport = udp_transport.borrow().clone();
++            self.handle_input_backlog(
++                conn,
++                writer,
++                result.io_channel_id,
++                result.user_channel_id,
++                result.message_channel_id,
++                result.input_events,
++                current_udp_transport.as_ref(),
++            )
++            .await?;
++        }
++
+         let desktop_size = self.display.lock().await.size().await;
+         let encoder = UpdateEncoder::new(
              desktop_size,
              surface_flags,
              update_codecs,
@@ -1860,7 +1982,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
  
          // By default every connection gets a cookie at activation. On request, only one that came
          // back with a verified cookie does.
-@@ -5757,6 +6026,7 @@
+@@ -5758,6 +6037,7 @@
              .opts
              .udp_bind_addr
              .map(|bind| multitransport::sideband_bind_addr(bind, self.connection_local_addr));
@@ -1868,7 +1990,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
          let tls_config = self
              .opts
              .security
-@@ -5777,6 +6047,12 @@
+@@ -5778,6 +6058,12 @@
          // synchronously as part of finalize, so establishing it must never
          // block the RDP handshake finalize itself is driving.
          let mut pending_udp_accept: Option<task::JoinHandle<Option<multitransport::UdpTransportHandle>>> = None;
@@ -1881,7 +2003,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
          loop {
              // Bounded: see `FINALIZE_TIMEOUT`. The bound belongs on THIS call
              // and not on `accept_finalize` itself or its callers — the loop
-@@ -5798,16 +6074,26 @@
+@@ -5799,16 +6085,26 @@
                  self,
                  async |request, _soft_sync| {
                      // Defensive only: reached only if the acceptor sent a
@@ -1913,15 +2035,17 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
                  },
              );
              let (new_framed, result) = match tokio::time::timeout(FINALIZE_TIMEOUT, finalize).await {
-@@ -6303,6 +6589,7 @@
+@@ -6304,6 +6600,9 @@
                  remotefx_quant: Quant::default(),
                  remotefx_entropy_coder: None,
                  udp_bind_addr: None,
++                max_static_channel_message_size: None,
++                max_dynamic_channel_message_size: None,
 +                udp_sideband: None,
              },
              creds: None,
              display: Arc::new(Mutex::new(Box::new(NoDisplay))),
-@@ -6559,6 +6846,18 @@
+@@ -6560,6 +6859,18 @@
          assert!(conn.udp_migration_allowed);
      }
  
@@ -1940,7 +2064,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
      #[tokio::test]
      async fn a_late_multitransport_failure_stops_the_pending_udp_accept() {
          use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
-@@ -7073,6 +7372,69 @@
+@@ -7074,6 +7385,69 @@
          );
          assert!(writer.0.is_empty(), "a refused message has nothing to put on the wire");
      }
@@ -2010,7 +2134,7 @@ diff -ruN ironrdp-server-1f4dee6b/src/server.rs base/src/server.rs
  }
  
  #[cfg(all(test, feature = "egfx"))]
-@@ -7239,6 +7601,44 @@
+@@ -7240,6 +7614,44 @@
  
      impl SvcServerProcessor for ResourceChannel {}
  
